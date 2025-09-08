@@ -1,0 +1,18 @@
+# Flask web framework
+Flask
+Werkzeug
+
+# Google API client libraries
+google-api-python-client
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+
+# HTTP requests
+requests
+
+# Date and time utilities
+python-dateutil
+
+# Environment variables
+python-dotenv
