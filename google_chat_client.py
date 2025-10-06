@@ -25,6 +25,7 @@ class GoogleChatClient:
         'https://www.googleapis.com/auth/chat.admin.spaces',
         'https://www.googleapis.com/auth/userinfo.email',
         'https://www.googleapis.com/auth/userinfo.profile',
+        'https://www.googleapis.com/auth/spreadsheets',
         'openid'
     ]
     
@@ -98,7 +99,34 @@ class GoogleChatClient:
             )
             
             flow.redirect_uri = Config.REDIRECT_URI
-            flow.fetch_token(code=code)
+            
+            try:
+                # Try to fetch token normally
+                flow.fetch_token(code=code)
+            except Exception as e:
+                # If it fails due to scope validation, fetch manually and ignore the validation
+                if "Scope has changed" in str(e):
+                    logger.info("Scope validation error detected, fetching token without validation")
+                    # Disable scope validation by modifying the session
+                    flow.oauth2session._client.scope = None
+                    # Manually fetch the token without scope validation
+                    token_response = flow.oauth2session.fetch_token(
+                        Config.get_oauth_config()['web']['token_uri'],
+                        code=code,
+                        client_secret=Config.GOOGLE_CLIENT_SECRET,
+                        include_client_id=True
+                    )
+                    # Manually create credentials from the token response
+                    flow.credentials = Credentials(
+                        token=token_response.get('access_token'),
+                        refresh_token=token_response.get('refresh_token'),
+                        token_uri=Config.get_oauth_config()['web']['token_uri'],
+                        client_id=Config.GOOGLE_CLIENT_ID,
+                        client_secret=Config.GOOGLE_CLIENT_SECRET,
+                        scopes=token_response.get('scope', '').split()
+                    )
+                else:
+                    raise
             
             credentials = flow.credentials
             
@@ -379,7 +407,7 @@ class GoogleChatClient:
             logger.error(f"Error removing member {membership_name}: {e}")
             raise
     
-    def list_messages(self, space_name: str, before_date: Optional[datetime] = None) -> List[Dict]:
+    def list_messages(self, space_name: str, before_date: Optional[datetime] = None, page_size: int = 100) -> List[Dict]:
         """List messages in a space, optionally filtering by date"""
         if not self.service:
             raise Exception("Service not initialized")
@@ -397,7 +425,7 @@ class GoogleChatClient:
             while True:
                 request = self.service.spaces().messages().list(
                     parent=space_name,
-                    pageSize=100,
+                    pageSize=page_size,
                     pageToken=page_token,
                     orderBy='createTime desc'
                 )
@@ -424,6 +452,11 @@ class GoogleChatClient:
                         else:
                             # No date filter, include all messages
                             messages.append(message)
+                        
+                        # If we only need 1 message (for latest date), break early
+                        if page_size == 1 and len(messages) >= 1:
+                            logger.debug("Got 1 message as requested, breaking early")
+                            return messages
                 
                 # Check for next page
                 page_token = response.get('nextPageToken')

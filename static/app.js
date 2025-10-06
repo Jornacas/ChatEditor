@@ -311,13 +311,10 @@ class ChatEditor {
             }
         }
         
-        // VERIFICACIÓN: Contar checkboxes marcados como doble verificación
+        // VERIFICACIÓN: Sincronizar con checkboxes visibles (puede haber diferencias por filtros)
         const checkedBoxes = document.querySelectorAll('.space-checkbox:checked');
         if (checkedBoxes.length !== count) {
-            console.warn(`⚠️ INCONSISTENCIA: selectedSpaces=${count}, checkboxes=${checkedBoxes.length}`);
-            this.log(`⚠️ INCONSISTENCIA DETECTADA: Set interno=${count}, Checkboxes marcados=${checkedBoxes.length}`);
-            
-            // CORRECCIÓN AUTOMÁTICA: Sincronizar el Set con los checkboxes
+            // CORRECCIÓN SILENCIOSA: Sincronizar el Set con los checkboxes visibles
             this.selectedSpaces.clear();
             checkedBoxes.forEach(checkbox => {
                 const spaceId = checkbox.dataset.spaceId;
@@ -326,7 +323,7 @@ class ChatEditor {
                 }
             });
             
-            // Actualizar contador después de corrección
+            // Actualizar contador después de sincronización
             const correctedCount = this.selectedSpaces.size;
             if (countElement) {
                 countElement.textContent = correctedCount;
@@ -338,16 +335,6 @@ class ChatEditor {
                     countElement.className = 'badge bg-secondary';
                 }
             }
-            
-            this.log(`✅ CORREGIDO: Ahora ${correctedCount} espacios seleccionados`);
-        }
-        
-        // Log de seguridad
-        if (count > 0) {
-            this.log(`📊 ESTADO ACTUAL: ${count} espacios seleccionados`);
-            // Listar IDs para verificación
-            const ids = Array.from(this.selectedSpaces);
-            this.log(`🔍 IDs seleccionados: ${ids.join(', ')}`);
         }
     }
 
@@ -411,16 +398,23 @@ class ChatEditor {
 
     updateRenewalType() {
         const isCleanMessages = document.getElementById('cleanMessages').checked;
+        
         const cleanDateConfig = document.getElementById('cleanDateConfig');
+        const spaceDatesTable = document.getElementById('spaceDatesTable');
         const renewalButtonText = document.getElementById('renewalButtonText');
         const memberFilters = document.getElementById('memberFiltersSection');
         
         if (isCleanMessages) {
             cleanDateConfig.style.display = 'block';
+            spaceDatesTable.style.display = 'block';
             renewalButtonText.textContent = 'Limpiar Mensajes en Espacios Seleccionados';
             if (memberFilters) memberFilters.style.display = 'none'; // Ocultar filtros de miembros
+            
+            // Detectar fechas automáticamente para espacios seleccionados
+            this.detectLatestDatesForSelectedSpaces();
         } else {
             cleanDateConfig.style.display = 'none';
+            spaceDatesTable.style.display = 'none';
             renewalButtonText.textContent = 'Renovar Espacios Seleccionados';
             if (memberFilters) memberFilters.style.display = 'block'; // Mostrar filtros de miembros
         }
@@ -527,12 +521,18 @@ class ChatEditor {
         let actionText = 'renovación';
         
         if (isCleanMessages) {
-            const cleanDate = document.getElementById('cleanDate').value;
+            // Recoger fechas individuales por espacio o usar fecha global como fallback
+            const spaceDates = this.collectSpaceIndividualDates(selectedSpaceIds);
+            const globalDate = document.getElementById('cleanDate').value;
             const filterType = document.getElementById('deleteSpecificDay').checked ? 'specificDay' : 'before';
-            requestData.clean_date = cleanDate;
+            
+            requestData.space_dates = spaceDates;
+            requestData.global_date = globalDate; // Fallback para espacios sin fecha individual
             requestData.filter_type = filterType;
             endpoint = '/api/spaces/clean';
             actionText = `limpieza de mensajes`;
+            
+            this.log(`🗓️ Procesando limpieza con fechas individuales: ${JSON.stringify(spaceDates)}`);
         } else {
             requestData.filters = {
                 excludeInactive: document.getElementById('excludeInactive').checked,
@@ -729,12 +729,159 @@ class ChatEditor {
         
         this.log(`✅ Estado limpiado: ${this.selectedSpaces.size} espacios seleccionados`);
     }
+
+    async detectLatestDatesForSelectedSpaces() {
+        if (this.selectedSpaces.size === 0) {
+            this.log(`ℹ️ No hay espacios seleccionados para detectar fechas`);
+            return;
+        }
+
+        this.log(`🔍 Detectando fechas más recientes para ${this.selectedSpaces.size} espacios...`);
+        
+        const tableBody = document.getElementById('spaceDatesTableBody');
+        tableBody.innerHTML = ''; // Limpiar tabla
+
+        let detectedCount = 0;
+        
+        for (const spaceId of this.selectedSpaces) {
+            // Intentar buscar por varios formatos posibles
+            let space = this.spaces.find(s => s.name === spaceId);
+            if (!space) {
+                space = this.spaces.find(s => s.name === `spaces/${spaceId}`);
+            }
+            if (!space) {
+                space = this.spaces.find(s => s.name && s.name.includes(spaceId));
+            }
+            
+            if (!space) {
+                continue;
+            }
+
+            try {
+                // Mostrar fila de carga
+                const loadingRow = this.createSpaceDateRow(space, null, true);
+                tableBody.appendChild(loadingRow);
+
+                // Obtener fecha del último mensaje
+                const url = `/api/spaces/${encodeURIComponent(spaceId)}/latest-message-date`;
+                const response = await fetch(url);
+                const data = await response.json();
+
+                // Remover fila de carga de forma segura
+                if (loadingRow.parentNode) {
+                    loadingRow.parentNode.removeChild(loadingRow);
+                }
+
+                if (data.success) {
+                    detectedCount++;
+                    const dateRow = this.createSpaceDateRow(space, data.latest_date, false);
+                    tableBody.appendChild(dateRow);
+                    
+                    this.log(`📅 ${space.displayName}: último mensaje ${data.latest_date || 'sin mensajes'}`);
+                } else {
+                    const errorRow = this.createSpaceDateRow(space, null, false, data.error);
+                    tableBody.appendChild(errorRow);
+                    this.log(`❌ Error detectando fecha para ${space.displayName}: ${data.error}`);
+                }
+                
+            } catch (error) {
+                this.log(`❌ Error detectando fecha para ${space.displayName}: ${error}`);
+                const errorRow = this.createSpaceDateRow(space, null, false, error.message);
+                
+                // Remover fila de carga de forma segura si existe
+                const existingLoadingRow = tableBody.querySelector('.loading');
+                if (existingLoadingRow && existingLoadingRow.parentNode) {
+                    existingLoadingRow.parentNode.removeChild(existingLoadingRow);
+                }
+                
+                tableBody.appendChild(errorRow);
+            }
+        }
+
+        this.log(`✅ Detección completada: ${detectedCount} fechas detectadas`);
+    }
+
+    createSpaceDateRow(space, latestDate, isLoading, error = null) {
+        const row = document.createElement('tr');
+        if (isLoading) row.classList.add('loading');
+
+        if (error) {
+            row.innerHTML = `
+                <td><i class="fas fa-comments me-1"></i> ${space.displayName}</td>
+                <td colspan="3" class="text-danger">
+                    <i class="fas fa-exclamation-triangle me-1"></i> Error: ${error}
+                </td>
+            `;
+        } else if (isLoading) {
+            row.innerHTML = `
+                <td><i class="fas fa-comments me-1"></i> ${space.displayName}</td>
+                <td colspan="3" class="text-center">
+                    <div class="spinner-border spinner-border-sm me-2" role="status"></div>
+                    Detectando fecha...
+                </td>
+            `;
+        } else {
+            const displayDate = latestDate || 'Sin mensajes';
+            const suggestedDate = latestDate || new Date().toISOString().split('T')[0];
+            
+            row.innerHTML = `
+                <td><i class="fas fa-comments me-1"></i> ${space.displayName}</td>
+                <td>
+                    ${latestDate ? `<span class="badge bg-success">${latestDate}</span>` : '<span class="badge bg-secondary">Sin mensajes</span>'}
+                </td>
+                <td>
+                    <input type="date" class="form-control form-control-sm space-date-input" 
+                           value="${suggestedDate}" data-space-id="${space.name}"
+                           max="${new Date().toISOString().split('T')[0]}">
+                </td>
+                <td>
+                    <button class="btn btn-outline-primary btn-sm" onclick="chatEditor.applyDateToAll('${suggestedDate}')">
+                        <i class="fas fa-copy me-1"></i> Usar para todos
+                    </button>
+                </td>
+            `;
+        }
+
+        return row;
+    }
+
+    applyDateToAll(date) {
+        const dateInputs = document.querySelectorAll('.space-date-input');
+        dateInputs.forEach(input => input.value = date);
+        
+        this.log(`📅 Fecha ${date} aplicada a todos los espacios`);
+        
+        // También actualizar el campo global
+        const globalDateInput = document.getElementById('cleanDate');
+        if (globalDateInput) {
+            globalDateInput.value = date;
+        }
+    }
+
+    collectSpaceIndividualDates(selectedSpaceIds) {
+        const spaceDates = {};
+        const dateInputs = document.querySelectorAll('.space-date-input');
+        
+        dateInputs.forEach(input => {
+            const spaceId = input.dataset.spaceId;
+            const date = input.value;
+            
+            // Solo incluir si el espacio está en los seleccionados y tiene fecha
+            if (selectedSpaceIds.includes(spaceId) && date) {
+                spaceDates[spaceId] = date;
+            }
+        });
+        
+        this.log(`📋 Fechas recolectadas: ${Object.keys(spaceDates).length} espacios con fechas individuales`);
+        return spaceDates;
+    }
 }
 
 
 // Initialize the application when DOM is loaded
+let chatEditor;
 document.addEventListener('DOMContentLoaded', () => {
-    new ChatEditor();
+    chatEditor = new ChatEditor();
 });
 
 // Handle OAuth callback

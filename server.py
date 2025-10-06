@@ -199,28 +199,40 @@ def clean_spaces():
     try:
         data = request.json
         space_ids = data.get('space_ids', [])
-        clean_date = data.get('clean_date')
+        
+        # Support for both individual dates and global date
+        space_dates = data.get('space_dates', {})  # Dict: {space_id: date}
+        global_date = data.get('global_date')  # Fallback date
+        clean_date = data.get('clean_date')  # Legacy support
+        
         filter_type = data.get('filter_type', 'before')  # 'before' o 'specificDay'
 
         if not space_ids:
             return jsonify({'success': False, 'error': 'No spaces selected'})
 
-        if not clean_date:
+        # Check if we have any date specification
+        if not space_dates and not global_date and not clean_date:
             return jsonify({'success': False, 'error': 'No date specified'})
 
         client = get_chat_client()
         if not client:
             return jsonify({'success': False, 'error': 'Not authenticated'})
 
-        # Create background job con filter_type
+        # Create background job with individual dates support
+        job_config = {
+            'space_dates': space_dates,
+            'global_date': global_date or clean_date,  # Use global_date or fallback to clean_date
+            'filter_type': filter_type
+        }
+        
         job_id = str(uuid.uuid4())
-        job = RenewalJob(job_id, space_ids, {'clean_date': clean_date, 'filter_type': filter_type}, job_type='clean')
+        job = RenewalJob(job_id, space_ids, job_config, job_type='clean')
         jobs[job_id] = job
 
-        # Start background thread
+        # Start background thread with new signature
         thread = threading.Thread(
             target=execute_clean_job,
-            args=(job_id, client, space_ids, clean_date)
+            args=(job_id, client, space_ids, space_dates, global_date or clean_date, filter_type)
         )
         thread.daemon = True
         thread.start()
@@ -390,21 +402,17 @@ def filter_members(members, filters):
     logger.info(f"Final filtered member count: {len(filtered)}")
     return filtered
 
-def execute_clean_job(job_id, client, space_ids, clean_date):
-    """Execute the message cleaning process in background"""
+def execute_clean_job(job_id, client, space_ids, space_dates, global_date, filter_type='before'):
+    """Execute the message cleaning process in background with individual dates support"""
     job = jobs[job_id]
     job.status = 'running'
 
     try:
-        logger.info(f"Starting clean job {job_id} for {len(space_ids)} spaces, cleaning with date {clean_date}")
+        logger.info(f"Starting clean job {job_id} for {len(space_ids)} spaces")
+        logger.info(f"Individual dates: {space_dates}")
+        logger.info(f"Global fallback date: {global_date}")
 
         from datetime import datetime, timezone
-        try:
-            clean_datetime = datetime.strptime(clean_date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
-        except ValueError:
-            raise Exception(f"Invalid date format: {clean_date}")
-
-        filter_type = job.filters.get('filter_type', 'before')
 
         results = {
             'cleaned_spaces': [],
@@ -418,18 +426,28 @@ def execute_clean_job(job_id, client, space_ids, clean_date):
             job.progress['spaces'][space_id]['status'] = 'running'
 
             try:
+                # Determine date for this specific space
+                space_date = space_dates.get(space_id, global_date)
+                if not space_date:
+                    raise Exception(f"No date specified for space {space_id}")
+                
+                try:
+                    clean_datetime = datetime.strptime(space_date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                except ValueError:
+                    raise Exception(f"Invalid date format for space {space_id}: {space_date}")
+
                 space = client.get_space(space_id)
                 if not space:
                     raise Exception(f"Space {space_id} not found")
 
                 space_name = space.get('displayName', 'Sin nombre')
-                job.progress['spaces'][space_id]['message'] = f'Buscando mensajes en {space_name}...'
+                job.progress['spaces'][space_id]['message'] = f'Buscando mensajes en {space_name} (fecha: {space_date})...'
 
                 all_messages = client.list_messages(space_id, before_date=None)
                 messages_to_delete = []
                 for msg in all_messages:
                     msg_date = datetime.fromisoformat(msg.get('createTime', '').replace('Z', '+00:00'))
-                    if (filter_type == 'before' and msg_date < clean_datetime) or \
+                    if (filter_type == 'before' and msg_date <= clean_datetime) or \
                        (filter_type == 'specificDay' and msg_date.date() == clean_datetime.date()):
                         messages_to_delete.append(msg)
 
@@ -446,12 +464,13 @@ def execute_clean_job(job_id, client, space_ids, clean_date):
                 results['cleaned_spaces'].append({
                     'space_name': space_name,
                     'space_id': space_id,
+                    'clean_date': space_date,
                     'messages_deleted': deleted_count,
                     'messages_failed': failed_count
                 })
                 
                 job.progress['spaces'][space_id]['status'] = 'completed'
-                job.progress['spaces'][space_id]['message'] = f'{deleted_count} mensajes eliminados.'
+                job.progress['spaces'][space_id]['message'] = f'{deleted_count} mensajes eliminados (fecha: {space_date}).'
 
             except Exception as space_error:
                 logger.error(f"Failed to clean space {space_id}: {space_error}")
@@ -477,6 +496,50 @@ def execute_clean_job(job_id, client, space_ids, clean_date):
         logger.error(f"Clean job {job_id} failed: {e}")
         job.status = 'failed'
         job.error = str(e)
+
+@app.route('/api/spaces/<space_id>/latest-message-date')
+def get_latest_message_date(space_id):
+    """Get the date of the most recent message in a space"""
+    try:
+        client = get_chat_client()
+        if not client:
+            return jsonify({'success': False, 'error': 'Not authenticated'})
+        
+        logger.info(f"🔍 Getting latest message date for space {space_id}")
+        
+        # Get recent messages (limit 1 to get the most recent)
+        messages = client.list_messages(space_id, before_date=None, page_size=1)
+        
+        if not messages:
+            return jsonify({
+                'success': True,
+                'latest_date': None,
+                'message': 'No messages found in space'
+            })
+        
+        # Get the most recent message date
+        latest_message = messages[0]
+        latest_date = latest_message.get('createTime', '')
+        
+        # Convert to readable format
+        from datetime import datetime
+        if latest_date:
+            # Parse Google's datetime format and convert to YYYY-MM-DD
+            dt = datetime.fromisoformat(latest_date.replace('Z', '+00:00'))
+            readable_date = dt.strftime('%Y-%m-%d')
+        else:
+            readable_date = None
+        
+        return jsonify({
+            'success': True,
+            'latest_date': readable_date,
+            'latest_datetime': latest_date,
+            'message_count': len(messages)
+        })
+        
+    except Exception as e:
+        logger.error(f"❌ Error getting latest message date for space {space_id}: {e}")
+        return jsonify({'success': False, 'error': str(e)})
 
 @app.route('/api/debug/messages/<space_id>')
 def debug_messages(space_id):
@@ -549,7 +612,20 @@ if __name__ == '__main__':
     if missing_vars:
         logger.error(f"Missing required environment variables: {', '.join(missing_vars)}")
         logger.error("Please check your .env file and ensure all required variables are set")
-        exit(1)
+        import sys
+        sys.exit(1)
     
     logger.info("Starting ChatEditor server...")
+    
+    # Abrir el navegador automáticamente
+    import webbrowser
+    import threading
+    def open_browser():
+        import time
+        time.sleep(1.5)  # Esperar a que el servidor se inicie
+        webbrowser.open('http://localhost:5000')
+    
+    # Abrir el navegador en un hilo separado
+    threading.Thread(target=open_browser, daemon=True).start()
+    
     app.run(debug=True, host='0.0.0.0', port=5000)

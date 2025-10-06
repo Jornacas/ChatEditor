@@ -1,12 +1,17 @@
 import os
+import sys
+import json
 from typing import Optional
+from pathlib import Path
 
 class Config:
     """Configuration class for ChatEditor application"""
     
-    # Google OAuth2 Configuration
-    GOOGLE_CLIENT_ID: str = os.environ.get('GOOGLE_CLIENT_ID', '')
-    GOOGLE_CLIENT_SECRET: str = os.environ.get('GOOGLE_CLIENT_SECRET', '')
+    # Google OAuth2 Configuration - Primero intenta archivo empresa, luego .env
+    GOOGLE_CLIENT_ID: str = ''
+    GOOGLE_CLIENT_SECRET: str = ''
+    ORGANIZATION_NAME: str = ''
+    CORPORATE_DOMAIN: str = ''
     
     # Application Configuration
     FLASK_SECRET_KEY: str = os.environ.get('FLASK_SECRET_KEY', 'dev-secret-key-change-in-production')
@@ -84,11 +89,34 @@ class Config:
 # Load environment variables from .env file if it exists
 def load_env_file(env_file: str = '.env') -> bool:
     """Load environment variables from .env file"""
-    if not os.path.exists(env_file):
+    # For PyInstaller, check both current directory and _internal directory
+    possible_paths = [
+        env_file,  # Current directory
+        os.path.join(os.path.dirname(__file__), env_file),  # Same dir as config.py
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), env_file),  # Absolute path
+    ]
+    
+    # For PyInstaller executables, also check _internal directory
+    if hasattr(sys, '_MEIPASS'):
+        possible_paths.extend([
+            os.path.join(sys._MEIPASS, env_file),
+            os.path.join(os.path.dirname(sys.executable), '_internal', env_file),
+        ])
+    
+    env_file_found = None
+    for path in possible_paths:
+        if os.path.exists(path):
+            env_file_found = path
+            break
+    
+    if not env_file_found:
+        print(f"DEBUG: .env file not found. Checked paths: {possible_paths}")
         return False
     
+    print(f"DEBUG: Loading .env from: {env_file_found}")
+    
     try:
-        with open(env_file, 'r', encoding='utf-8') as f:
+        with open(env_file_found, 'r', encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#') and '=' in line:
@@ -101,5 +129,52 @@ def load_env_file(env_file: str = '.env') -> bool:
         print(f"Warning: Could not load .env file: {e}")
         return False
 
-# Auto-load .env file if it exists
+def load_enterprise_credentials():
+    """Carga credenciales de empresa desde archivo local"""
+    # For PyInstaller, check both current directory and _internal directory
+    possible_paths = [
+        'empresa_credenciales.json',  # Current directory
+        Path(__file__).parent / 'empresa_credenciales.json',  # Same dir as config.py
+    ]
+    
+    # For PyInstaller executables, also check _internal directory
+    if hasattr(sys, '_MEIPASS'):
+        possible_paths.extend([
+            Path(sys._MEIPASS) / 'empresa_credenciales.json',
+            Path(os.path.dirname(sys.executable)) / '_internal' / 'empresa_credenciales.json',
+        ])
+    
+    enterprise_file = None
+    for path in possible_paths:
+        if Path(path).exists():
+            enterprise_file = Path(path)
+            break
+    
+    if enterprise_file and enterprise_file.exists():
+        try:
+            with open(enterprise_file, 'r', encoding='utf-8') as f:
+                creds = json.load(f)
+                
+            # Verificar si está configurado
+            if creds.get('_configurado', False):
+                Config.GOOGLE_CLIENT_ID = creds.get('google_client_id', '')
+                Config.GOOGLE_CLIENT_SECRET = creds.get('google_client_secret', '')
+                Config.ORGANIZATION_NAME = creds.get('organizacion', '')
+                Config.CORPORATE_DOMAIN = creds.get('dominio_corporativo', '')
+                print(f"OK Credenciales empresariales cargadas para: {Config.ORGANIZATION_NAME}")
+                return True
+            else:
+                print("WARN Archivo empresa_credenciales.json encontrado pero no configurado")
+                print("     IT debe completar las credenciales y cambiar '_configurado' a true")
+                
+        except Exception as e:
+            print(f"ERROR Error cargando credenciales empresariales: {e}")
+    
+    # Fallback a variables de entorno/.env
+    Config.GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '')
+    Config.GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET', '')
+    return False
+
+# Auto-load credenciales (primero empresa, luego .env)
 load_env_file()
+load_enterprise_credentials()
